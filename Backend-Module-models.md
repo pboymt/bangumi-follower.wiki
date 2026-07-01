@@ -604,30 +604,222 @@ async def refresh_all_posters():
 
 ## Config 嵌套模型结构
 
+路径: `models/config.py` (266 行)
+
+9 个 Pydantic 子模型通过 `Config` 根模型聚合，构成应用的完整配置结构。配置文件为 `config/config.json`（生产）或 `config/config_dev.json`（开发）。
+
+### 层次总览
+
 ```
 Config
-├── Program              (rss_time, rename_time, webui_port)
-├── Downloader           (type, host_, username_, password_, path, ssl)
-│   └── 凭据通过 property 展开 ${VAR} 环境变量
-├── RSSParser            (enable, filter[], language)
-├── BangumiManage        (enable, eps_complete, rename_method, group_tag, remove_bad_torrent)
-├── Log                  (debug_enable)
-├── Proxy                (enable, type, host, port, username_, password_)
-│   └── 凭据同样支持环境变量展开
-├── Notification         (enable, providers[], 含旧版兼容迁移)
-│   └── NotificationProvider
-│       ├── type, enabled
-│       ├── token_, chat_id_           (通用凭据)
-│       ├── webhook_url_              (discord/wecom)
-│       ├── server_url_               (gotify/bark)
-│       ├── device_key_ / user_key_ / api_token_  (bark/pushover)
-│       ├── template                  (webhook 自定义模板)
-│       └── url_                      (通用 webhook)
-├── ExperimentalOpenAI   (enable, api_key, api_base, api_type, model, ...)
-└── Security             (login_whitelist[], login_tokens[], mcp_whitelist[], mcp_tokens[])
+├── Program              (调度时间 + WebUI 端口)
+├── Downloader           (下载客户端连接)
+├── RSSParser            (RSS 解析过滤)
+├── BangumiManage        (文件整理与重命名)
+├── Log                  (日志级别)
+├── Proxy                (HTTP/SOCKS 代理)
+├── Notification         (通知推送，含旧版迁移)
+│   └── NotificationProvider[]  (多提供者列表)
+├── ExperimentalOpenAI   (AI 标题解析)
+└── Security             (访问控制白名单)
 ```
 
-**关键设计:**
-- 凭据字段尾加 `_` 存储原始值，通过 property 调用 `expandvars()` 展开 `${VAR}`，支持 Docker 容器环境变量注入
-- `Notification` 含 `@model_validator` 自动将旧版单提供者配置迁移到新版多提供者格式
-- `Security` 的 whitelist 为空列表语义不同: login=允许所有，mcp=拒绝所有
+### 各子模型详情
+
+#### Program — 调度与端口
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `rss_time` | `int` | `900` | RSS 轮询间隔（秒） |
+| `rename_time` | `int` | `60` | 重命名循环间隔（秒） |
+| `webui_port` | `int` | `7892` | Web 管理界面端口 |
+
+#### Downloader — 下载客户端
+
+| 字段 | 类型 | 默认值 | 别名 | 说明 |
+|---|---|---|---|---|
+| `type` | `str` | `"qbittorrent"` | — | 下载器类型 |
+| `host_` | `str` | `"172.17.0.1:8080"` | `"host"` | 下载器地址（Docker 默认网桥 IP） |
+| `username_` | `str` | `"admin"` | `"username"` | 登录用户名 |
+| `password_` | `str` | `"adminadmin"` | `"password"` | 登录密码 |
+| `path` | `str` | `"/downloads/Bangumi"` | — | 下载保存路径 |
+| `ssl` | `bool` | `false` | — | 是否启用 HTTPS |
+
+**环境变量展开:**
+```python
+@property
+def host(self) -> str:
+    return _expand(self.host_)   #  "$HOST" → os.environ["HOST"]
+```
+
+尾随下划线字段存储原始值（可能含 `${VAR}`），property 同名（不含 `_`）通过 `os.path.expandvars()` 展开。序列化时 `by_alias=True` 输出无下划线名称。
+
+#### RSSParser — RSS 解析
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `enable` | `bool` | `true` | 启用 RSS 解析 |
+| `filter` | `list[str]` | `["720", "\\d+-\\d+"]` | 过滤器关键词（blocklist regex） |
+| `language` | `str` | `"zh"` | 首选标题语言 |
+
+#### BangumiManage — 文件整理
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `enable` | `bool` | `true` | 启用番剧管理（重命名+整理） |
+| `eps_complete` | `bool` | `false` | 补全缺失剧集 |
+| `rename_method` | `str` | `"pn"` | 重命名方法（pn/advance/normal） |
+| `group_tag` | `bool` | `false` | 文件名中是否包含字幕组标签 |
+| `remove_bad_torrent` | `bool` | `false` | 下载完成后是否删除种子文件 |
+
+#### Log — 日志
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `debug_enable` | `bool` | `false` | 启用调试日志 |
+
+#### Proxy — 代理
+
+| 字段 | 类型 | 默认值 | 别名 | 说明 |
+|---|---|---|---|---|
+| `enable` | `bool` | `false` | — | 启用代理 |
+| `type` | `str` | `"http"` | — | 代理类型 (http/socks5) |
+| `host` | `str` | `""` | — | 代理主机 |
+| `port` | `int` | `0` | — | 代理端口 |
+| `username_` | `str` | `""` | `"username"` | 代理用户名 |
+| `password_` | `str` | `""` | `"password"` | 代理密码 |
+
+同样支持 `_expand()` 环境变量展开。
+
+#### Notification — 通知配置
+
+**自动旧版迁移:**
+```python
+@model_validator(mode="after")
+def migrate_legacy_config(self) -> "Notification":
+    if self.type and not self.providers:
+        legacy_provider = NotificationProvider(
+            type=self.type, enabled=True,
+            token=self.token_ or "", chat_id=self.chat_id_ or "",
+        )
+        self.providers = [legacy_provider]
+    return self
+```
+
+当旧配置 `type` 存在但新格式 `providers` 为空时，自动包裹为 `NotificationProvider` 列表。
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `enable` | `bool` | `false` | 启用通知推送 |
+| `providers` | `list[NotificationProvider]` | `[]` | 通知提供者列表 |
+| `type` | `Optional[str]` | `None` | **[已弃用]** 旧版单提供者类型 |
+| `token_` | `Optional[str]` | `None` | **[已弃用]** 旧版 token |
+| `chat_id_` | `Optional[str]` | `None` | **[已弃用]** 旧版 chat_id |
+
+##### NotificationProvider — 通知提供者
+
+| 字段 | 类型 | 默认值 | 别名 | 说明 | 适用渠道 |
+|---|---|---|---|---|---|
+| `type` | `str` | **必填** | — | 提供者类型 | 全部 |
+| `enabled` | `bool` | `true` | — | 启用状态 | 全部 |
+| `token_` | `Optional[str]` | `None` | `"token"` | 认证令牌 | telegram, discord |
+| `chat_id_` | `Optional[str]` | `None` | `"chat_id"` | 聊天/频道 ID | telegram |
+| `webhook_url_` | `Optional[str]` | `None` | `"webhook_url"` | Webhook URL | discord, wecom |
+| `server_url_` | `Optional[str]` | `None` | `"server_url"` | 服务器 URL | gotify, bark |
+| `device_key_` | `Optional[str]` | `None` | `"device_key"` | 设备密钥 | bark |
+| `user_key_` | `Optional[str]` | `None` | `"user_key"` | 用户密钥 | pushover |
+| `api_token_` | `Optional[str]` | `None` | `"api_token"` | API 令牌 | pushover |
+| `template` | `Optional[str]` | `None` | — | 自定义消息模板 | webhook |
+| `url_` | `Optional[str]` | `None` | `"url"` | 通用 URL | webhook |
+
+所有以 `_` 结尾的字段均通过 property 支持 `${VAR}` 环境变量展开。
+
+#### ExperimentalOpenAI — AI 解析
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `enable` | `bool` | `false` | 启用 OpenAI 标题解析 |
+| `api_key` | `str` | `""` | API 密钥 |
+| `api_base` | `str` | `"https://api.openai.com/v1"` | API 端点 |
+| `api_type` | `Literal["azure", "openai"]` | `"openai"` | API 类型 |
+| `api_version` | `str` | `"2023-05-15"` | API 版本（仅 Azure） |
+| `model` | `str` | `"gpt-3.5-turbo"` | 模型名（OpenAI 模式） |
+| `deployment_id` | `str` | `""` | 部署 ID（Azure 模式） |
+
+**`api_base` 字段校验器:**
+```python
+@field_validator("api_base")
+@classmethod
+def validate_api_base(cls, value: str) -> str:
+    if value == "https://api.openai.com/":
+        return "https://api.openai.com/v1"  # 自动修正尾部斜杠路径
+    return value
+```
+
+#### Security — 访问控制
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `login_whitelist` | `list[str]` | `[]` | 登录 IP/CIDR 白名单，**空 = 允许所有** |
+| `login_tokens` | `list[str]` | `[]` | 绕过登录认证的 Bearer Token |
+| `mcp_whitelist` | `list[str]` | `[]` | MCP IP/CIDR 白名单，**空 = 拒绝所有 IP** |
+| `mcp_tokens` | `list[str]` | `[]` | MCP Bearer Token 认证 |
+
+**关键语义差异:** `login_whitelist` 为空时允许所有 IP 登录；`mcp_whitelist` 为空时拒绝所有 IP 访问（但 `mcp_tokens` 仍可工作）。
+
+### 根模型 Config
+
+```python
+class Config(BaseModel):
+    program: Program = Program()
+    downloader: Downloader = Downloader()
+    rss_parser: RSSParser = RSSParser()
+    bangumi_manage: BangumiManage = BangumiManage()
+    log: Log = Log()
+    proxy: Proxy = Proxy()
+    notification: Notification = Notification()
+    experimental_openai: ExperimentalOpenAI = ExperimentalOpenAI()
+    security: Security = Security()
+```
+
+**序列化行为覆写:**
+```python
+def model_dump(self, *args, by_alias=True, **kwargs):
+    return super().model_dump(*args, by_alias=by_alias, **kwargs)
+
+def dict(self, *args, by_alias=True, **kwargs):
+    return self.model_dump(*args, by_alias=by_alias, **kwargs)
+```
+
+默认 `by_alias=True`，使带别名的字段（如 `host_` → `host`）在序列化时使用无下划线名称，对外暴露的 JSON 配置不包含尾随下划线。
+
+### `_expand()` 环境变量展开机制
+
+```python
+from os.path import expandvars
+
+def _expand(value: str | None) -> str:
+    return expandvars(value) if value else ""
+```
+
+| 存储值 | 环境变量 | 展开结果 |
+|---|---|---|
+| `"$HOST"` | `HOST=192.168.1.100:8080` | `"192.168.1.100:8080"` |
+| `"${USER}_${PASS}"` | `USER=admin`, `PASS=secret` | `"admin_secret"` |
+| `"adminadmin"` | —（无变量语法） | `"adminadmin"` |
+| `None` | — | `""` |
+
+**设计意图:** 支持 Docker 容器通过环境变量注入凭据，避免敏感信息硬编码在 `config.json` 中。`conf/config.py` 中的 `ENV_TO_ATTR` 映射和 `Settings` 类的 `__init__` 进一步将 `AB_*` 前缀的环境变量注入到配置模型中。
+
+### 配置加载链路
+
+```
+config.json/环境变量
+  → conf/const.py: DEFAULT_SETTINGS（出厂默认值）
+  → conf/config.py: Settings.__init__()
+    → 读取 JSON 文件
+    → 调用 _migrate_old_config()（处理旧版字段重命名）
+    → 环境变量覆盖（ENV_TO_ATTR 映射）
+    → 保存回 config.json
+  → models/config.py: Config（Pydantic 校验与默认值填充）
+```
