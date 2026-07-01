@@ -43,84 +43,113 @@ from module.database import Database
 
 ## 模块依赖关系
 
+> 箭头方向: `A → B` 表示 "A 依赖于 B"（A 使用 B 的功能）。无依赖的模块（models、conf、ab_decorator、utils）只作为被依赖方出现，不从其他业务模块导入。
+
 ```mermaid
 graph TD
-    subgraph "数据层"
+    subgraph "无依赖 (底层)"
         models[models - 数据模型]
-        database[database - 数据库引擎]
         conf[conf - 配置与常量]
+        ab_decorator[ab_decorator - 装饰器]
+        utils[utils - 工具函数]
     end
 
     subgraph "基础设施"
         network[network - HTTP 客户端]
-        ab_decorator[ab_decorator - 装饰器]
-        utils[utils - 工具函数]
         checker[checker - 静态检查]
     end
 
     subgraph "业务层"
         parser[parser - 标题解析器]
         downloader[downloader - 下载客户端]
+        notification[notification - 通知系统]
         rss[rss - RSS 引擎]
         searcher[searcher - 种子搜索]
         manager[manager - 文件管理/重命名]
-        notification[notification - 通知系统]
     end
 
     subgraph "安全与 API"
         security[security - JWT/WebAuthn]
+        database[database - 数据库引擎]
         mcp[mcp - MCP 服务器]
         api[api - REST API 路由]
     end
 
     subgraph "编排层"
-        core[core - Program 主协调器]
         update[update - 启动/迁移]
+        core[core - Program 主协调器]
     end
 
-    conf --> models
-    conf --> database
-    conf --> network
-    conf --> parser
-    conf --> downloader
+    %% 无依赖模块不画入箭头（没有指向其他模块的依赖）
+    
+    %% 基础设施依赖
+    network --> conf
+    checker --> conf
 
-    models --> database
-    models --> api
-    models --> mcp
+    %% 业务层依赖
+    parser --> conf
+    parser --> network
+    parser --> models
 
-    network --> rss
-    network --> searcher
-    network --> notification
-    network --> downloader
+    downloader --> conf
+    downloader --> network
+    downloader --> ab_decorator
 
-    parser --> manager
-    parser --> rss
-    parser --> searcher
+    notification --> network
+    notification --> models
+    notification --> conf
 
-    database --> manager
-    database --> rss
-    database --> api
-    database --> security
-    database --> mcp
+    rss --> parser
+    rss --> network
+    rss --> database
+    rss --> models
+    rss --> conf
 
-    downloader --> manager
-    downloader --> api
+    searcher --> network
+    searcher --> rss
+    searcher --> models
+    searcher --> conf
 
-    ab_decorator --> downloader
+    manager --> downloader
+    manager --> database
+    manager --> parser
+    manager --> notification
+    manager --> models
+    manager --> conf
 
-    manager --> core
-    rss --> core
-    notification --> manager
-    checker --> core
+    %% 安全与 API 层依赖
+    security --> database
+    security --> models
+    security --> conf
 
-    security --> api
+    database --> models
+    database --> conf
 
-    update --> core
-    utils --> update
+    api --> manager
+    api --> rss
+    api --> searcher
+    api --> security
+    api --> database
+    api --> models
+    api --> conf
 
-    api --> main.py
-    mcp --> main.py
-    core --> main.py
+    mcp --> manager
+    mcp --> searcher
+    mcp --> rss
+    mcp --> downloader
+    mcp --> database
+    mcp --> models
+    mcp --> conf
+
+    %% 编排层依赖
+    update --> database
+    update --> conf
+    update --> utils
+
+    core --> rss
+    core --> manager
+    core --> checker
+    core --> conf
 ```
 
 ---
