@@ -43,15 +43,18 @@ from module.database import Database
 
 ## 模块依赖关系
 
-> 箭头方向: `A → B` 表示 "A 依赖于 B"（A 使用 B 的功能）。无依赖的模块（models、conf、ab_decorator、utils）只作为被依赖方出现，不从其他业务模块导入。
+> 箭头方向: `A → B` 表示 "A 依赖于 B"（A 使用 B 的功能）。以下为**直接依赖**关系（不含间接传递）。
 
 ```mermaid
 graph TD
-    subgraph "无依赖 (底层)"
+    subgraph "无依赖"
         models[models - 数据模型]
-        conf[conf - 配置与常量]
-        ab_decorator[ab_decorator - 装饰器]
         utils[utils - 工具函数]
+        ab_decorator[ab_decorator - 装饰器]
+    end
+
+    subgraph "基础服务"
+        conf[conf - 配置与常量]
     end
 
     subgraph "基础设施"
@@ -80,76 +83,98 @@ graph TD
         core[core - Program 主协调器]
     end
 
-    %% 无依赖模块不画入箭头（没有指向其他模块的依赖）
-    
+    %% 基础服务依赖
+    conf --> models
+    conf --> utils
+
     %% 基础设施依赖
     network --> conf
+    network --> models
     checker --> conf
+    checker --> models
+    checker --> update
 
     %% 业务层依赖
     parser --> conf
-    parser --> network
     parser --> models
 
     downloader --> conf
+    downloader --> models
     downloader --> network
-    downloader --> ab_decorator
 
-    notification --> network
-    notification --> models
     notification --> conf
+    notification --> models
+    notification --> network
+    notification --> database
 
-    rss --> parser
-    rss --> network
-    rss --> database
-    rss --> models
     rss --> conf
+    rss --> models
+    rss --> network
+    rss --> parser
+    rss --> database
+    rss --> downloader
 
-    searcher --> network
-    searcher --> rss
-    searcher --> models
     searcher --> conf
+    searcher --> models
+    searcher --> network
+    searcher --> parser
+    searcher --> rss
 
-    manager --> downloader
-    manager --> database
-    manager --> parser
-    manager --> notification
-    manager --> models
     manager --> conf
+    manager --> models
+    manager --> parser
+    manager --> database
+    manager --> downloader
+    manager --> rss
+    manager --> searcher
 
     %% 安全与 API 层依赖
-    security --> database
-    security --> models
     security --> conf
+    security --> models
+    security --> database
+    security --> mcp
 
-    database --> models
     database --> conf
+    database --> models
+    database --> security
 
-    api --> manager
+    api --> conf
+    api --> models
+    api --> core
+    api --> database
+    api --> security
+    api --> network
+    api --> parser
+    api --> downloader
     api --> rss
     api --> searcher
-    api --> security
-    api --> database
-    api --> models
-    api --> conf
+    api --> manager
+    api --> notification
 
-    mcp --> manager
-    mcp --> searcher
-    mcp --> rss
-    mcp --> downloader
-    mcp --> database
-    mcp --> models
     mcp --> conf
+    mcp --> models
+    mcp --> downloader
+    mcp --> rss
+    mcp --> searcher
+    mcp --> manager
 
     %% 编排层依赖
-    update --> database
     update --> conf
+    update --> models
     update --> utils
+    update --> network
+    update --> rss
 
+    core --> conf
+    core --> models
+    core --> checker
+    core --> database
+    core --> downloader
+    core --> notification
+    core --> parser
     core --> rss
     core --> manager
-    core --> checker
-    core --> conf
+    core --> update
 ```
 
 ---
