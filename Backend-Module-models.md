@@ -335,40 +335,270 @@ torrent.rss_id ──→ rssitem.id
 
 仅 `downloaded: bool` 字段，用于标记种子已下载。
 
-### user.py — 认证模型
+### user.py — 认证模型体系
 
-| 模型 | 字段 | 用途 |
-|---|---|---|
-| `UserLogin` | `username: str`, `password: str(min_length=8)` | 登录请求体 |
-| `UserUpdate` | `username?`, `password?`（含校验） | 更新账户请求体 |
-| `Token` | `token: str`, `token_type: str` | JWT 响应 |
-| `TokenData` | `username: str \| None` | JWT payload |
+`user.py` 定义了 5 个模型，覆盖从数据库存储到 JWT 令牌的完整认证链路。
 
-### passkey.py — WebAuthn 模型
+#### User (SQLModel, table=True)
 
-| 模型 | 字段 | 用途 |
-|---|---|---|
-| `PasskeyCreate` | `name`, `attestation_response: dict` | 注册请求 |
-| `PasskeyList` | `id`, `name`, `created_at`, `last_used_at`, `backup_eligible`, `aaguid` | 前端列表（无敏感数据） |
-| `PasskeyDelete` | `passkey_id: int` | 删除请求 |
-| `PasskeyAuthStart` | `username?` | 认证开始（可发现凭据可选） |
-| `PasskeyAuthFinish` | `username?`, `credential: dict` | 认证完成 |
+```python
+class User(SQLModel, table=True):
+    id: int = Field(default=None, primary_key=True)
+    username: str = Field("admin", min_length=4, max_length=20, regex=r"^[a-zA-Z0-9_]+$")
+    password: str = Field("", min_length=8)
+```
 
-### api.py — 通用 API 请求体
+| 特性 | 说明 |
+|---|---|
+| 默认账户 | `admin` / `adminadmin`（首次启动时由 `add_default_user()` 创建） |
+| 用户名约束 | 4-20 字符，仅允许字母数字下划线 |
+| 密码约束 | 最少 8 字符，存储为 bcrypt 哈希（由 `security/jwt.py` 中的 `get_password_hash()` 处理） |
+| 验证层级 | SQLite 不原生支持 regex/min_length，Pydantic 在应用层校验 |
 
-| 模型 | 字段 | 用途 |
-|---|---|---|
-| `RssLink` | `rss_link: str` | RSS 分析/收集/订阅请求 |
-| `AddRule` | `title: str`, `season: int` | 添加规则 |
-| `ChangeConfig` | `config: dict` | 配置更新 |
-| `ChangeRule` | `rule: dict` | 规则更新 |
+#### UserLogin (SQLModel)
 
-### response.py — 统一响应
+```python
+class UserLogin(SQLModel):
+    username: str
+    password: str = Field(..., min_length=8)
+```
 
-| 模型 | 字段 | 用途 |
-|---|---|---|
-| `ResponseModel` | `status`, `status_code`, `msg_en`, `msg_zh`, `data?` | 完整响应（含 HTTP 状态码和数据） |
-| `APIResponse` | `status`, `msg_en`, `msg_zh` | 简单响应（仅状态和消息） |
+**使用链路:** `POST /api/v1/auth/login` → `api/auth.py` 接收此模型 → 调用 `database/user.py: auth_user()` → 验证 bcrypt 哈希 → 发放 JWT。
+
+`password` 字段使用 `Field(...)` 表示必填（无默认值），`min_length=8` 确保空字符串被拒绝。
+
+#### UserUpdate (SQLModel)
+
+```python
+class UserUpdate(SQLModel):
+    username: Optional[str] = Field(None, min_length=4, max_length=20, regex=r"^[a-zA-Z0-9_]+$")
+    password: Optional[str] = Field(None, min_length=8)
+```
+
+两个字段均为 `Optional`，支持仅更新用户名或仅更新密码的局部更新。
+
+**使用链路:** `POST /api/v1/auth/update` → `api/auth.py` → `database/user.py: update_user()` → 若提供了新密码则 bcrypt 加密 → 持久化。
+
+#### Token (BaseModel)
+
+```python
+class Token(BaseModel):
+    token: str
+    token_type: str
+```
+
+登录成功后的 JWT 响应体。`token` 为 JWT 字符串，`token_type` 固定为 `"bearer"`。
+
+在 `api/auth.py` 的 `/login` 端点中构造:
+
+```python
+return {
+    "token": create_access_token(data={"sub": user.username}),
+    "token_type": "bearer",
+}
+```
+
+#### TokenData (BaseModel)
+
+```python
+class TokenData(BaseModel):
+    username: str | None = None
+```
+
+JWT 的 `sub` 声明解码后的结构体，在 `security/jwt.py: decode_token()` 中用于承载解析出的用户名。
+
+---
+
+### passkey.py — WebAuthn 通行密钥模型
+
+实现 WebAuthn/FIDO2 无密码认证，支持可发现凭据（discoverable credentials / passkeys）。
+
+#### Passkey (SQLModel, table=True) — 数据库表
+
+```python
+__tablename__ = "passkey"
+```
+
+| 字段分组 | 字段 | WebAuthn 规范对应 | 说明 |
+|---|---|---|---|
+| **关联** | `id` | — | PK |
+| | `user_id` | — | FK → user.id, INDEX |
+| **标识** | `name` | — | 用户自定义设备名 ("iPhone 15 Pro") |
+| **核心凭据** | `credential_id` | `credential.rawId` → Base64URL | UNIQUE + INDEX，用于查找对应凭据 |
+| | `public_key` | `credential.response.publicKey` (CBOR) | Base64 编码的 COSE_Key |
+| | `sign_count` | `credential.response.signCount` | **防克隆攻击**: 每次认证时递增，服务端比对 |
+| **认证器信息** | `aaguid` | `credential.response.getAuthenticatorData().aaguid` | 标识认证器型号（如 Apple 的 "Apple Passkey Manager"） |
+| | `transports` | `credential.response.transports` | JSON 数组: `["usb", "nfc", "ble", "internal"]` |
+| **审计** | `created_at` | — | `datetime.now(timezone.utc)` |
+| | `last_used_at` | — | 每次认证后更新 |
+| **备份状态** | `backup_eligible` | `credential.response.flags.BE` | 是否为多设备凭据（如 iCloud Keychain） |
+| | `backup_state` | `credential.response.flags.BS` | 当前备份是否已创建 |
+
+**WebAuthn 注册流程中的数据流:**
+
+```
+浏览器: navigator.credentials.create({publicKey: ...})
+  → 返回 PublicKeyCredential
+    → credential.rawId              → Passkey.credential_id (Base64URL 编码)
+    → credential.response.publicKey → Passkey.public_key (CBOR → Base64)
+    → credential.response.attestation → 由 webauthn 库验证
+```
+
+#### PasskeyCreate (BaseModel)
+
+```python
+class PasskeyCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    attestation_response: dict
+```
+
+`POST /api/v1/passkey/register/verify` 的请求体。`attestation_response` 是浏览器 `navigator.credentials.create()` 返回的完整响应字典，由 `webauthn` 库在服务端验证。
+
+#### PasskeyList (BaseModel)
+
+```python
+class PasskeyList(BaseModel):
+    id: int
+    name: str
+    created_at: datetime
+    last_used_at: Optional[datetime]
+    backup_eligible: bool
+    aaguid: Optional[str]
+```
+
+返回给前端的凭据列表，**不含敏感数据**（`credential_id`、`public_key`、`sign_count`）。由 `database/passkey.py: to_list_model()` 从表模型转换。
+
+#### PasskeyDelete (BaseModel)
+
+```python
+class PasskeyDelete(BaseModel):
+    passkey_id: int
+```
+
+`POST /api/v1/passkey/delete` 请求体。
+
+#### PasskeyAuthStart (BaseModel)
+
+```python
+class PasskeyAuthStart(BaseModel):
+    username: Optional[str] = None  # Optional for discoverable credentials
+```
+
+`POST /api/v1/passkey/auth/options` 请求体。`username` 可选:
+- **有 username**: 服务端生成 `allowCredentials` 列表，限制特定凭据
+- **无 username**: 可发现凭据模式，由浏览器/设备自动选择
+
+#### PasskeyAuthFinish (BaseModel)
+
+```python
+class PasskeyAuthFinish(BaseModel):
+    username: Optional[str] = None
+    credential: dict
+```
+
+`POST /api/v1/passkey/auth/verify` 请求体。`credential` 是浏览器 `navigator.credentials.get()` 返回的完整响应，由 `PasskeyAuthStrategy` 验证签名并更新 `sign_count`。
+
+---
+
+### api.py — API 请求体定义
+
+```python
+class RssLink(BaseModel):
+    rss_link: str
+
+class AddRule(BaseModel):
+    title: str
+    season: int
+
+class ChangeConfig(BaseModel):
+    config: dict
+
+class ChangeRule(BaseModel):
+    rule: dict
+```
+
+> ⚠️ 这 4 个模型虽然在 `models/api.py` 中定义，但在 v3.2.4 的代码库中**未被任何模块导入或使用**。对应的 API 端点直接在路由函数中使用原始参数而非这些模型。可视为**遗留定义**或为后续重构预留。
+
+---
+
+### response.py — 统一响应格式
+
+后端所有 API 响应统一使用这两个模型，确保中英双语消息的一致格式。
+
+#### ResponseModel — 完整响应
+
+```python
+class ResponseModel(BaseModel):
+    status: bool
+    status_code: int
+    msg_en: str
+    msg_zh: str
+    data: dict | None = None
+```
+
+| 字段 | 类型 | 示例 | 说明 |
+|---|---|---|---|
+| `status` | `bool` | `true` | 操作是否成功 |
+| `status_code` | `int` | `200` | HTTP 状态码（调用方可通过 `api/response.py: u_response()` 转为实际状态码） |
+| `msg_en` | `str` | `"Success"` | 英文消息 |
+| `msg_zh` | `str` | `"成功"` | 中文消息 |
+| `data` | `dict \| None` | `{"version": "3.2.4"}` | 可选负载数据 |
+
+**使用方式:**
+
+```python
+# 在业务代码中构造 ResponseModel
+return ResponseModel(
+    status=True,
+    status_code=200,
+    msg_en="Bangumi deleted.",
+    msg_zh="番剧已删除。",
+    data={"bangumi_id": _id},
+)
+
+# 在 API 路由中将 ResponseModel 转为 JSONResponse
+from module.api.response import u_response
+return u_response(result)  # 根据 status_code 设置 HTTP 状态码
+```
+
+`u_response()` 在 `api/response.py` 中实现:
+
+```python
+def u_response(response_model: ResponseModel) -> JSONResponse:
+    return JSONResponse(
+        status_code=response_model.status_code,
+        content={
+            "status": response_model.status,
+            "msg_en": response_model.msg_en,
+            "msg_zh": response_model.msg_zh,
+            "data": response_model.data,
+        },
+    )
+```
+
+**使用统计:** `ResponseModel` 在 `module/manager/torrent.py` 中被大量使用（约 30+ 处），每个方法返回双语状态消息。`api/` 层的路由通过 `u_response()` 包装后返回给客户端。
+
+#### APIResponse — 简化响应
+
+```python
+class APIResponse(BaseModel):
+    status: bool
+    msg_en: str
+    msg_zh: str
+```
+
+不含 `status_code` 和 `data`，用于不需要状态码和负载的简单操作响应。
+
+**使用方式:** 作为 FastAPI 的 `response_model` 装饰器参数，用于 OpenAPI 文档生成:
+
+```python
+@router.get("/refresh/poster/all", response_model=APIResponse)
+async def refresh_all_posters():
+    ...
+    return {"status": True, "msg_en": "Posters refreshed.", "msg_zh": "海报已刷新。"}
+```
+
+**使用统计:** 仅 `api/bangumi.py` 中约 9 个端点使用 `response_model=APIResponse`。
 
 ---
 
