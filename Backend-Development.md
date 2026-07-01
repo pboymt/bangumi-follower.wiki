@@ -1,10 +1,12 @@
-# 后端依赖
+# 后端开发环境
 
-> 基于 `backend/pyproject.toml`，Python >= 3.13
+> 基于 `backend/pyproject.toml` 与 `backend/dev.sh`，Python >= 3.13
 
 ---
 
-## 运行时依赖
+## 依赖
+
+### 运行时依赖
 
 | 依赖 | 版本 | 用途 |
 |---|---|---|
@@ -58,3 +60,20 @@
 ## 包管理
 
 - 使用 `uv` 包管理器，`package = false`（不作为 pip 可安装包发布）
+
+## 开发脚本
+
+路径: `backend/dev.sh`
+
+功能: **一键初始化并启动开发环境**。
+
+| 步骤 | 说明 |
+|---|---|
+| `python3 -m venv venv` | 创建虚拟环境 |
+| `pip install -r requirements-dev.txt` | 通过清华镜像安装开发依赖 |
+| `pre-commit install` | 安装 git 预提交钩子 |
+| 创建 `config/` 目录 | 确保配置目录存在 |
+| 生成 `module/__version__.py` | 若缺失则写入 `VERSION='DEV_VERSION'` |
+| `uvicorn main:app --reload --port 7892` | 启动热重载开发服务器 |
+
+> 注意: `uv` 是生产环境的包管理器（`uv.lock`），而 `dev.sh` 使用传统的 `pip` + `requirements-dev.txt` 来启动 `venv` 开发环境。
