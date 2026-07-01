@@ -18,6 +18,267 @@
 
 ---
 
+## 逐文件代码分析
+
+### `const.py` — 默认值与环境变量映射
+
+**`DEFAULT_SETTINGS`** 是 150+ 行的出厂默认值字典，覆盖 9 个配置节：
+
+```python
+DEFAULT_SETTINGS = {
+    "program":         {"rss_time": 900, "rename_time": 60, "webui_port": 7892},
+    "downloader":      {"type": "qbittorrent", "host": "172.17.0.1:8080", ...},
+    "rss_parser":      {"enable": True, "filter": ["720", "\\d+-\\d+"], "language": "zh"},
+    "bangumi_manage":  {"enable": True, "eps_complete": False, "rename_method": "pn", ...},
+    "log":             {"debug_enable": False},
+    "proxy":           {"enable": False, "type": "http", ...},
+    "notification":    {"enable": False, "providers": []},
+    "experimental_openai": {"enable": False, "api_key": "", ...},
+    "security":        {"login_whitelist": [], "mcp_whitelist": [...], ...},
+}
+```
+
+**`ENV_TO_ATTR`** 定义 15 个 `AB_*` 环境变量到模型属性的映射。3 种映射形式:
+
+| 形式 | 示例 | 含义 |
+|---|---|---|
+| 字符串 | `"AB_DOWNLOADER_HOST": "host"` | 直接赋值 |
+| 元组 | `"AB_INTERVAL_TIME": ("rss_time", lambda e: int(e))` | 转换后赋值 |
+| 列表 | `"AB_HTTP_PROXY": [...]` | 一个值拆分到多字段 |
+
+`AB_HTTP_PROXY` 处理逻辑: 传入 `host:port`，拆分为 `enable=True, type="http", host, port`。
+`AB_SOCKS` 处理逻辑: 传入 `host,port,username,password`（逗号分隔），拆分为 5 个字段。
+
+**`BCOLORS`** 是终端 ANSI 颜色辅助类:
+
+```python
+BCOLORS._(BCOLORS.OKGREEN, "success", "done")
+# → "\033[92msuccess, done\033[0m"
+```
+
+所有颜色常量以 `\033[9Xm` 格式定义，`ENDC = "\033[0m"` 重置。
+
+---
+
+### `config.py` — Settings 单例
+
+**`CONFIG_PATH` 选择逻辑**（第 22-26 行）:
+
+```python
+CONFIG_PATH = (
+    CONFIG_ROOT / "config_dev.json"
+    if VERSION == "DEV_VERSION"
+    else CONFIG_ROOT / "config.json"
+).resolve()
+```
+
+开发环境使用 `config_dev.json`，生产用 `config.json`，避免相互覆盖。
+
+**`Settings.__init__`**（第 39-45 行）:
+
+```python
+def __init__(self):
+    super().__init__()
+    if CONFIG_PATH.exists():
+        self.load()
+        self.save()        # 加载后立即保存（触发迁移持久化）
+    else:
+        self.init()
+```
+
+关键细节: `super().__init__()` 调用 `Config(BaseModel)` 的构造器，用 Pydantic 默认值初始化所有字段。然后根据文件是否存在走加载或初始化路径。
+
+**`Settings.load()`**（第 47-54 行）:
+
+```python
+def load(self):
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        config = json.load(f)
+    config = self._migrate_old_config(config)
+    config_obj = Config.model_validate(config)    # Pydantic 校验
+    self.__dict__.update(config_obj.__dict__)     # 批量赋值
+```
+
+使用 `model_validate()` 进行 Pydantic 校验，而不是直接解析 JSON。
+
+**`Settings._migrate_old_config()`**（第 57-82 行）:
+
+6 种迁移处理:
+1. `sleep_time → rss_time`: 旧名存在且新名不存在时重命名；新旧都存在时删旧名
+2. `times → rename_time`: 同上
+3. `data_version`: 直接删除
+4. `rss_parser.type/custom_url/token/enable_tmdb`: 全部删除
+5. `security` 缺失: 插入 `DEFAULT_SETTINGS["security"]`（含局域网 MCP 白名单）
+
+**`Settings.init()`** — 首次启动引导（第 91-95 行）:
+
+```python
+def init(self):
+    load_dotenv(".env")          # 加载 .env 文件（若存在）
+    self.__load_from_env()       # 从 os.environ 读取 AB_* 变量
+    self.save()                  # 写入 config.json
+```
+
+**`Settings.__load_from_env()`**（第 97-114 行）:
+
+遍历 `ENV_TO_ATTR`，对每个环境变量:
+- 字符串 → 直接赋值 `config_dict[section][attr_name] = os.environ[env]`
+- 元组 → `attr[1](os.environ[env])` 转换后赋值
+- 列表 → 遍历每个 `(attr_name, converter)` 子项
+
+最后 `Config.model_validate(config_dict)` 校验后更新 `self.__dict__`。
+
+**`Settings.__val_from_env()`**（第 117-121 行）:
+
+```python
+@staticmethod
+def __val_from_env(env: str, attr: tuple | str):
+    if isinstance(attr, tuple):
+        return attr[1](os.environ[env])
+    return os.environ[env]
+```
+
+**`group_rules` property**（第 123-125 行）:
+
+```python
+@property
+def group_rules(self):
+    return self.__dict__["group_rules"]
+```
+
+提供一个访问器，但在 `Config` 模型中未定义 `group_rules` 字段。实际运行时由 `Config.model_validate()` 的 `extra="ignore"`（Pydantic v2 默认）容忍——该字段来自 JSON 中的遗留/自定义数据。
+
+**`settings = Settings()`**（第 128 行）:
+
+模块级单例，在 `from module.conf import settings` 时立刻构造。
+
+---
+
+### `log.py` — 异步队列日志
+
+**`setup_logger(level, reset)`**（第 15-52 行）:
+
+```python
+def setup_logger(level: int = logging.INFO, reset: bool = False):
+    global _listener
+    level = logging.DEBUG if settings.log.debug_enable else level
+    LOG_ROOT.mkdir(exist_ok=True)
+    if reset and LOG_PATH.exists():
+        LOG_PATH.unlink(missing_ok=True)
+```
+
+`reset=True` 时删除旧日志文件，在 `main.py` 启动时传入。
+
+日志格式:
+```python
+LOGGING_FORMAT = "[%(asctime)s] %(levelname)-8s  %(message)s"
+TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+```
+
+Handler 链路:
+```python
+log_queue: SimpleQueue = SimpleQueue()
+queue_handler = QueueHandler(log_queue)     # 生产者：主线程写队列
+_listener = QueueListener(
+    log_queue, file_handler, stream_handler,
+    respect_handler_level=True               # 按各自 level 分发
+)
+_listener.start()
+atexit.register(_listener.stop)             # 进程退出时停止
+```
+
+这样做的好处是日志写入（文件 I/O）发生在后台线程，主线程（尤其是 asyncio 事件循环）不会被阻塞。
+
+最后抑制 httpx 的请求日志：
+```python
+logging.getLogger("httpx").setLevel(logging.WARNING)
+```
+
+---
+
+### `uvicorn_logging.py` — uvicorn 日志配置
+
+纯数据字典，供 uvicorn 的 `log_config` 参数使用:
+
+```python
+logging_config = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "default": {"format": "...", "datefmt": "..."}
+    },
+    "handlers": {
+        "file": {"class": "logging.handlers.RotatingFileHandler", "filename": LOG_PATH, ...},
+        "console": {"class": "logging.StreamHandler", ...},
+    },
+    "loggers": {
+        "uvicorn":        {"handlers": ["console"], "level": "INFO"},
+        "uvicorn.error":  {"level": "WARNING"},
+        "uvicorn.access": {"handlers": ["console"], "level": "DEBUG", "propagate": False},
+    },
+}
+```
+
+注意：uvicorn 自身的日志走 console handler，而业务日志走 `log.py` 的双 handler（console + file）。
+
+---
+
+### `parse.py` — CLI 参数解析
+
+```python
+def parse():
+    parser = argparse.ArgumentParser(prog="Auto Bangumi", ...)
+    parser.add_argument("-d", "--debug", action="store_true", help="debug mode")
+    return parser.parse_args()
+```
+
+仅一个参数 `--debug`。返回值用于 `main.py` 中判断是否传给 `setup_logger`。
+
+---
+
+### `search_provider.py` — 搜索源配置
+
+```python
+DEFAULT_PROVIDER = {
+    "mikan": "https://mikanani.me/RSS/Search?searchstr=%s",
+    "nyaa":  "https://nyaa.si/?page=rss&q=%s&c=0_0&f=0",
+    "dmhy":  "http://dmhy.org/topics/rss/rss.xml?keyword=%s",
+}
+```
+
+三个默认 RSS 搜索源，`%s` 为搜索关键词占位符。
+
+`load_provider()`: 文件存在则读 `config/search_provider.json`，否则写入默认值返回。
+
+`SEARCH_CONFIG = load_provider()`: 模块加载时即初始化。
+
+`save_provider(providers)`: 写入 JSON 文件并更新模块级 `SEARCH_CONFIG` 全局变量。
+
+---
+
+### `__init__.py` — 模块公开接口
+
+```python
+from .config import VERSION, settings
+from .log import LOG_PATH, setup_logger
+from .search_provider import SEARCH_CONFIG
+
+TMDB_API = "32b19d6a05b512190a056fa4e747cbbc"   # 硬编码
+DATA_PATH = "sqlite:///data/data.db"             # 默认数据库 URL
+LEGACY_DATA_PATH = Path("data/data.json")
+VERSION_PATH = Path("config/version.info")
+POSTERS_PATH = Path("data/posters")
+
+PLATFORM = "Windows" if sys.platform == "win32" else "Unix"
+```
+
+注意：
+- `TMDB_API` 硬编码在源码中，未通过配置或环境变量管理
+- `DATA_PATH` 固定为 `sqlite:///data/data.db`，不支持运行时更改
+- `LEGACY_DATA_PATH` 保留用于 `data/data.json` → SQLite 数据迁移
+
+---
+
 ## 核心流程
 
 ### 1. 配置加载路径
