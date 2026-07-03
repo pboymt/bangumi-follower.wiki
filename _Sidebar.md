@@ -15,3 +15,4 @@
     - [[Backend-Module-database]]
     - [[Backend-Module-security]]
     - [[Backend-Module-rss]]
+    - [[Backend-Module-notification]]
