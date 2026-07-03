@@ -16,3 +16,4 @@
     - [[Backend-Module-security]]
     - [[Backend-Module-rss]]
     - [[Backend-Module-notification]]
+    - [[Backend-Module-searcher]]
