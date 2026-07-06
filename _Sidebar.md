@@ -21,5 +21,5 @@
     - [[Backend-Module-checker]]
     - [[Backend-Module-manager]]
     - [[Backend-Module-mcp]]
-    - [[Backend-Module-api]]
     - [[Backend-Module-core]]
+    - [[Backend-Module-api]]
