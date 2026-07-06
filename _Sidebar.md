@@ -19,4 +19,4 @@
     - [[Backend-Module-searcher]]
     - [[Backend-Module-update]]
     - [[Backend-Module-checker]]
-    - [[Backend-Module-manager]]
+    - [[Backend-Module-mcp]]
