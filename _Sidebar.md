@@ -20,4 +20,4 @@
     - [[Backend-Module-update]]
     - [[Backend-Module-checker]]
     - [[Backend-Module-manager]]
-    - [[Backend-Module-mcp]]
+    - [[Backend-Module-core]]
