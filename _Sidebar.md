@@ -17,4 +17,4 @@
     - [[Backend-Module-rss]]
     - [[Backend-Module-notification]]
     - [[Backend-Module-searcher]]
-    - [[Backend-Module-checker]]
+    - [[Backend-Module-manager]]
